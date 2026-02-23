@@ -2,7 +2,10 @@ import streamlit as st
 import psycopg2
 import pandas as pd
 import os
-from sqlalchemy import create_engine
+import uuid
+import time
+from sqlalchemy import create_engine, text, event
+from databricks.sdk import WorkspaceClient
 
 # Page configuration
 st.set_page_config(
@@ -63,26 +66,52 @@ st.markdown("""
 
 @st.cache_resource
 def get_database_connection():
-    """Create and cache database connection"""
+    """Create and cache Lakebase database connection with OAuth token rotation"""
     try:
-        db_host = os.getenv('DB_HOST')
-        db_port = os.getenv('DB_PORT', '5432')
-        db_name = os.getenv('DB_NAME')
-        db_user = os.getenv('DB_USER')
-        db_password = os.getenv('DB_PASSWORD')
+        # Get Lakebase instance configuration from environment
+        instance_name = os.getenv('LAKEBASE_INSTANCE_NAME')
+        username = os.getenv('LAKEBASE_USERNAME')
 
         # Validate environment variables
-        if not all([db_host, db_name, db_user, db_password]):
-            st.error("⚠️ Database credentials not properly configured. Please set all required environment variables.")
+        if not all([instance_name, username]):
+            st.error("⚠️ Lakebase credentials not properly configured. Please set LAKEBASE_INSTANCE_NAME and LAKEBASE_USERNAME environment variables.")
             st.stop()
 
-        # Create SQLAlchemy engine
-        connection_string = f"postgresql://{db_user}:{db_password}@{db_host}:{db_port}/{db_name}"
-        engine = create_engine(connection_string)
+        # Initialize Databricks Workspace Client
+        w = WorkspaceClient()
 
-        return engine
+        # Get instance details
+        instance = w.database.get_database_instance(name=instance_name)
+        host = instance.read_write_dns
+        port = 5432
+        database = "databricks_postgres"
+
+        # Create SQLAlchemy engine with OAuth token rotation
+        connection_pool = create_engine(
+            f"postgresql+psycopg2://{username}:@{host}:{port}/{database}"
+        )
+
+        # Global variables for token rotation
+        postgres_password = None
+        last_password_refresh = time.time()
+
+        @event.listens_for(connection_pool, "do_connect")
+        def provide_token(dialect, conn_rec, cargs, cparams):
+            nonlocal postgres_password, last_password_refresh
+            # Refresh token if it's None or older than 15 minutes (900 seconds)
+            if postgres_password is None or time.time() - last_password_refresh > 900:
+                print("🔄 Refreshing Lakebase OAuth token")
+                cred = w.database.generate_database_credential(
+                    request_id=str(uuid.uuid4()),
+                    instance_names=[instance_name]
+                )
+                postgres_password = cred.token
+                last_password_refresh = time.time()
+            cparams["password"] = postgres_password
+
+        return connection_pool
     except Exception as e:
-        st.error(f"❌ Failed to connect to database: {str(e)}")
+        st.error(f"❌ Failed to connect to Lakebase: {str(e)}")
         st.stop()
 
 @st.cache_data
